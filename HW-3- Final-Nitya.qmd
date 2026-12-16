@@ -1,0 +1,553 @@
+---
+title: "Do Rural and Urban Americans Spend Their Days Differently? Predicting where someone lives from how they spend their day"
+author: "Nitya Kaul"
+format: html
+editor: visual
+execute:
+  warning: false
+  message: false
+---
+
+# Introduction
+
+I was born in New York City and grew up in Calcutta, both very populous cities. However, I went to highschool in rural New Mexico and go to college in a small town in Vermont. I spend my time differently in rural vs urban settings. In a cities, I spend more time eating out, going to the cinema and commuting. In both Vermont and New Mexico, I spend a lot of time hanging out with friends in my dorm, and cooking at home. So, I was curious to see the difference in the people who live in urban vs rural settings. I also had some assumptions- that rural people would be more religious, do less paid work, and spend more time in upkeep/ chores as cars and houses probably get dirtier quicker when exposed to weather elements.
+
+I used the American Time Use Survey (ATUS), where one person per household describes everything they did the day before, minute by minute. I wanted to first explore the data and then use unsupervised techniques to see if rural and urban Americans spend their days differently. I tried to see if I group people only by how they spend their day, did rural and urban people end up in different groups? I used PCA and k-means clustering to see if that happened.
+
+Based on results from my unsupervised learning, there were some gaps between the two groups- TV, upkeep and time doing paid work. I wanted to see if these could be good predictors for if a person was urban or rural. I used KNN, a random forest and gradient boosted tree alongside a new method, a **support vector machine (SVM)**. I then compared the models using Cohen's Kappa and accuracy.
+
+```{r}
+#| label: setup
+library(tidyverse)
+library(knitr)
+library(mice)
+library(class)
+library(rpart)
+library(rpart.plot)
+library(e1071)
+library(caret)
+library(vcd)
+library(factoextra)
+library(dendextend)
+library(ranger)
+```
+
+## Making sense of the data
+
+The ATUS Activity Summary file has one row per person and a column of minutes for each activity code with the first two digits being the big category (01 = personal care, 05 = work).
+
+```{r}
+#| label: read
+atus_raw <- read_csv("atussum_0325.dat", col_types = cols(TUCASEID = col_character()))
+dim(atus_raw)
+```
+
+I filtered the data to 2022–2025 so COVID-era days don't throw things off. ATUS data collection was suspended from mid-March to mid-May 2020, and quarantines greatly changed how people spent their time. I also kept only adults 18+, because younger people rarely work full-time jobs or have adult responsibilities and I thought they would complicate a general pattern.
+
+```{r}
+#| label: filter
+atus <- atus_raw |>
+  filter(TUYEAR >= 2022, TEAGE >= 18)
+nrow(atus)
+table(atus$TUYEAR)
+table(atus$GTMETSTA)
+```
+
+I grouped the 400+ activity columns into 21 categories. I split housework into chores (cleaning, laundry, cooking) and upkeep (home repairs, yard work, animals, vehicles), because I expected rural people to have more property to look after, and gave religion its own category because I expected rural people to be more religious. I gave relaxing its own category and split socializing (in person vs phone calls) and travel (commuting vs other travel). Instead of lumping the rest into one "everything else" group, I gave education, reading and volunteering their own categories and combined the small leisure activities (music, hobbies, concerts, museums) into hobbies & entertainment. The only time left over is unrecorded time, which I treat as missing data below.
+
+```{r}
+#| label: categories
+atus <- atus |>
+  mutate(sleep            = rowSums(across(starts_with("t0101"))),
+         personal_care    = rowSums(across(starts_with("t01"))) - sleep,
+         chores           = rowSums(across(starts_with(c("t0201", "t0202", "t0209", "t0299")))),
+         upkeep           = rowSums(across(starts_with(c("t0203", "t0204", "t0205", "t0206", "t0207", "t0208")))),
+         caregiving       = rowSums(across(starts_with(c("t03", "t04")))),
+         paid_work        = rowSums(across(starts_with("t05"))),
+         shopping_errands = rowSums(across(starts_with(c("t07", "t08", "t09", "t10")))),
+         eating           = rowSums(across(starts_with("t11"))),
+         socializing      = rowSums(across(starts_with(c("t1201", "t1202")))),   
+         phone_calls      = rowSums(across(starts_with("t16"))),
+         tv               = t120303 + t120304,
+         games_computer   = t120307 + t120308,
+         relaxing         = t120301,                                             
+         sports           = rowSums(across(starts_with("t13"))),
+         religion         = rowSums(across(starts_with("t14"))),
+         commuting        = rowSums(across(starts_with("t1805"))),               
+         other_travel     = rowSums(across(starts_with("t18"))) - commuting,
+         education_time   = rowSums(across(starts_with("t06"))),                 
+         reading          = t120312,
+         volunteering     = rowSums(across(starts_with("t15"))),
+         hobbies_entertainment = t120302 + t120305 + t120306 + t120309 + t120310 + t120311 + t120313 +
+                                 t120399 + t129999 + rowSums(across(starts_with(c("t1204", "t1205")))),
+         unrecorded       = rowSums(across(starts_with("t50"))))   
+# gaps, "can't remember etc
+```
+
+```{r}
+#| label: tidy
+atus <- atus |>
+  transmute(id = TUCASEID, year = TUYEAR, weight = TUFNWGTP,
+            area = case_when(GTMETSTA == 1 ~ "Urban",
+                             GTMETSTA == 2 ~ "Rural",
+                             GTMETSTA == 3 ~ NA),
+            age = TEAGE,
+            female = as.numeric(TESEX == 2),
+            employed = as.numeric(TELFS %in% c(1, 2)),
+            kids = TRCHILDNUM,
+            earnings = TRERNWA,
+            hours = TEHRUSLT,
+            weekend = as.numeric(TUDIARYDAY %in% c(1, 7)),
+            sleep, personal_care, chores, upkeep, caregiving, paid_work, shopping_errands,
+            eating, socializing, phone_calls, tv, games_computer, relaxing, sports, religion,
+            commuting, other_travel, education_time, reading, volunteering, hobbies_entertainment,
+            unrecorded) |>
+  mutate(area = factor(area, levels = c("Rural", "Urban")))
+```
+
+## Missing data
+
+For 326 people, the Census hides their location for privacy. Whether it's hidden probably depends on where they live, making it missing not at random (MNAR). This is my focus outcome variable, so I dropped them as there are still many people left (29563).
+
+```{r}
+#| label: missing-metro
+table(atus$area, useNA = "always")
+atus <- atus |> filter(!is.na(area))
+```
+
+```{r}
+#| label: area-plot
+#| fig-height: 3
+atus |>
+  count(area) |>
+  ggplot(aes(x = n, y = area, fill = area)) +
+  geom_col(width = 0.6) +
+  geom_text(aes(label = format(n, big.mark = ",")), hjust = -0.1) +
+  scale_fill_manual(values = c(Rural = "orange", Urban = "lightblue"), guide = "none") +
+  scale_x_continuous(limits = c(0, 28000)) +
+  labs(x = "Number of adults", y = NULL, title = "Rural and urban adults in the sample (2022-2025)") +
+  theme_minimal()
+```
+
+Only 15% of the sample is rural, which matters a lot for how I measure accuracy later.
+
+**Unrecorded time:**
+
+About 11 minutes a day can't be coded (gaps, "can't remember," refused).
+
+```{r}
+#| label: missing-unrecorded
+atus |>
+  group_by(area) |>
+  summarise(unrecorded_minutes = weighted.mean(unrecorded, weight))
+```
+
+It's the same for rural and urban adults, so it doesn't look related to area. I leave it out by not including it in my activities list, so it isn't used in the PCA, clustering or models. Everything else in each person's day is kept as it is.
+
+**Weekly earnings:** About 12% of workers are missing earnings.
+
+```{r}
+#| label: missing-earnings
+workers <- atus |> filter(employed == 1)
+table(earnings_missing = workers$earnings < 0)
+prop.table(table(workers$area, earnings_missing = workers$earnings < 0), 1) |> round(3)
+table(hours_vary = workers$hours == -4)
+```
+
+If it were missing completely at random (MCAR), the share would be similar everywhere, but it's 14.6% for rural vs 11.2% for urban workers. Since it relates to things I can see, I treated it as missing at random (MAR) and imputed it with random forest imputation, which fills each gap with a real earnings value from similar workers. Non-workers get 0.
+
+```{r}
+#| label: impute
+workers_to_impute <- workers |>
+  transmute(earnings = ifelse(earnings < 0, NA, earnings / 100),   
+            # 2 implied decimals based on the way ATUS actually stores earnings
+            hours    = ifelse(hours < 0, NA, hours),
+            age, female, kids)
+colSums(is.na(workers_to_impute))
+
+imputed <- mice(workers_to_impute, m = 1, method = "rf", seed =1, printFlag=FALSE)
+workers_filled <- complete(imputed)
+
+atus$weekly_earnings <- 0
+atus$weekly_earnings[atus$employed == 1] <- workers_filled$earnings
+```
+
+# How do rural and urban days differ?
+
+I used weighted mean with the ATUS weights so averages represent the US population.
+
+```{r}
+#| label: explore-means
+activities <- c("sleep", "personal_care", "chores", "upkeep", "caregiving", "paid_work", "shopping_errands",
+                "eating", "socializing", "phone_calls", "tv", "games_computer", "relaxing", "sports",
+                "religion", "commuting", "other_travel", "education_time", "reading", "volunteering",
+                "hobbies_entertainment")
+
+area_means <- atus |>
+  group_by(area) |>
+  summarise(across(all_of(activities), \(x) weighted.mean(x, weight))) |>
+  pivot_longer(-area, names_to = "activity", values_to = "minutes") |>
+  pivot_wider(names_from = area, values_from = minutes) |>
+  mutate(difference = Rural - Urban) |>
+  arrange(desc(difference))
+
+kable(area_means, digits = 1, col.names = c("Activity", "Rural", "Urban", "Rural - Urban"))
+```
+
+```{r}
+#| label: explore-plot
+#| fig-height: 5.5
+area_means |>
+  pivot_longer(c(Rural, Urban), names_to = "area", values_to = "minutes") |>
+  ggplot(aes(x = minutes, y = reorder(activity, difference), fill = area)) +
+  geom_col(position = "dodge") +
+  scale_fill_manual(values = c(Rural = "orange", Urban = "lightblue")) +
+  labs(x = "Average minutes per day", y = NULL, fill = NULL,
+       title = "Average minutes per day, rural vs urban adults (2022-2025)",
+       subtitle = "Sorted from most rural (top) to most urban (bottom)") +
+  theme_minimal()
+```
+
+Rural adults spend more time on TV (+25 minutes), upkeep (+17), relaxing (+8) and chores (+8), while urban adults spend more time on paid work (+41), commuting and sports (+4 each).
+
+# Unsupervised learning: what kinds of days are there?
+
+## PCA
+
+PCA is my first unsupervised test. Without being told who is rural, it finds the directions in which people's days differ the most. If rural and urban days were really different, that difference should show up as one of these main directions. Many activities are 0 for most people and hours for a few, so I used log(minutes + 1) and scaled everything.
+
+```{r}
+#| label: pca
+activity_logs <- atus |>
+  select(all_of(activities)) |>
+  mutate(across(everything(), \(x) log(x + 1)))
+
+scaled_logs <- activity_logs |>
+  scale()
+
+pca <- scaled_logs |>
+  prcomp()
+```
+
+```{r}
+#| label: pca-elbow
+data.frame(pcs = 1:ncol(scaled_logs),
+           cumulative = cumsum(pca$sdev^2 / ncol(scaled_logs))) |>
+  ggplot(aes(pcs, cumulative)) +
+  geom_line() +
+  geom_point() +
+  labs(x = "Number of principal components", y = "Cumulative proportion of variance",
+       title = "Elbow plot for PCA") +
+  theme_minimal()
+```
+
+There's no clear elbow: after PC2, each component adds only 4–6%, and it takes 8 PCs to capture half the variation. Days vary in many separate ways rather than along a few main patterns.
+
+```{r}
+#| label: pca-biplot
+#| fig-height: 6
+set.seed(1)
+sample_rows <- sample(nrow(pca$x), 2000)
+scores <- data.frame(pca$x[sample_rows, 1:2], area = atus$area[sample_rows])
+
+arrows <- pca$rotation |>
+  as.data.frame() |>
+  rownames_to_column("activity") |>
+  filter(abs(PC1) > 0.2 | abs(PC2) > 0.2)
+
+ggplot() +
+  geom_point(data = scores, aes(PC1, PC2, color = area), alpha = 0.3, size = 0.8) +
+  geom_segment(data = arrows, aes(x = 0, y = 0, xend = PC1 * 6, yend = PC2 * 6),
+               arrow = arrow(length = unit(0.2, "cm"))) +
+  geom_text(data = arrows, aes(x = PC1 * 6.8, y = PC2 * 6.8, label = activity), size = 3) +
+  scale_color_manual(values = c(Rural = "orange", Urban = "lightblue")) +
+  labs(x = "PC1 (11.0%): non-work days <-> work days",
+       y = "PC2 (8.4%): stay-at-home <-> out-and-about",
+       color = NULL, title = "Biplot of 2,000 random people",
+       subtitle = "Arrows show each activity's loadings (stretched 6x so they're visible)") +
+  theme_minimal()
+```
+
+Each dot is a person and each arrow an activity; people further in an arrow's direction spent more time on it. PC1 separates work days (paid work and commuting) from non-work days, and PC2 separates out and about days (travel, errands, socializing) from stay at home days (TV and sleep). The main ways days differ are about work and home activities. Rural people are spread through the whole cloud, leaning only slightly toward stay-at-home days. This makes sense- there are probably less reasons to leave frequently: people buy lots of groceries and can fit them in a car, people have larger homes and can probably entertain themselves at home in more different ways and also it takes more effort to leave home to go somewhere compared to a short walk in the city.
+
+To check whether *any* direction separates the two groups, I compared rural and urban people's average scores on all 21 PCs, in standard deviations. When the data organizes itself, rural vs urban is not one of the main ways days differ.
+
+## K-means clustering
+
+I wanted to see if one group was "rural" when K-means sorted people into groups of similar days without seeing the area column.
+
+```{r}
+#| label: kmeans-elbow
+# k-means starts from random centers, so nstart = 25 tries 25 random starts and keeps the best one
+set.seed(1)
+within_ss <- NULL
+
+for (k in 1:8) {
+  within_ss <- c(within_ss, kmeans(scaled_logs, centers = k, nstart = 25)$tot.withinss)
+}
+
+plot(1:8, within_ss, type = "b",
+     xlab = "Number of clusters (k)", ylab = "Total within-cluster sum of squares",
+     main = "Elbow plot for k-means")
+```
+
+Like PCA, there's no sharp elbow. The curve starts flattening around 4, so I used k = 4.
+
+```{r}
+#| label: kmeans-fit
+#| fig-height: 6
+set.seed(1)
+my_kmeans <- scaled_logs |>
+  kmeans(centers = 4, nstart = 25)
+
+atus <- atus |>
+  mutate(cluster = my_kmeans$cluster)
+
+atus |>
+  group_by(cluster) |>
+  summarise(across(all_of(activities), mean)) |>
+  pivot_longer(-cluster) |>
+  ggplot() +
+  geom_tile(aes(x = factor(cluster), y = name, fill = value)) +
+  geom_text(aes(x = factor(cluster), y = name, label = round(value, 0)), color = "white") +
+  labs(x = "Cluster", y = NULL, fill = "Minutes",
+       title = "Average minutes per day in each k-means cluster") +
+  theme_minimal()
+```
+
+The four clusters are interesting. Cluster 2 and 4 seem to be relaxing days, with high sleep, lowest paid work, high TV. Cluster 3 seems to be school days ( 4.7 hours of education), probably for the college and other kinds of students and part time jobs ( 1. 75 hours paid work). Cluster 1 seems to be work days (8 hours of work plus commuting). Cluster 2,4 and then Cluster 1 match PCA's two directions.
+
+```{r}
+#| label: kmeans-area
+table(cluster = atus$cluster, area = atus$area)
+
+atus |>
+  ggplot() +
+  geom_bar(aes(x = factor(cluster), fill = area), position = "fill") +
+  scale_fill_manual(values = c(Rural = "orange", Urban = "lightblue")) +
+  labs(x = "Cluster", y = "Share of people", fill = NULL,
+       title = "Rural and urban share of each k-means cluster") +
+  theme_minimal()
+```
+
+The rural share has a slight lean, with there being a slightly larger share of rural people in the stay at home clusters (2,4). Just like in the earlier biplot, but no actual rural cluster.
+
+I wanted to see what the two groups would look like if there was just one split of the sample.
+
+```{r}
+#| label: kmeans-two
+set.seed(1)
+two_kmeans <- scaled_logs |>
+  kmeans(centers = 2, nstart = 25)
+
+# what does each cluster look like, and how rural is it?
+atus |>
+  mutate(two_cluster = two_kmeans$cluster) |>
+  group_by(two_cluster) |>
+  summarise(people        = n(),
+            paid_work     = mean(paid_work),
+            commuting     = mean(commuting),
+            tv            = mean(tv),
+            chores        = mean(chores),
+            percent_rural = mean(area == "Rural") * 100) |>
+  kable(digits = c(0, 0, 0, 0, 0, 0, 1),
+        col.names = c("Cluster", "People", "Paid work (min)", "Commuting (min)",
+                      "TV (min)", "Chores (min)", "% rural"),
+        caption = "What the two k-means clusters look like")
+
+
+```
+
+The resulting two clusters are work and stay at home days, not rural vs urban ( as evidenced by the % rural which is low, but slightly higher in the stay at home cluster).
+
+# Predicting rural vs urban from work, tv and upkeep
+
+I looked at the biggest rural-urban gaps I saw and I wanted to use those strongest differences from above, and turn it into a supervised learning question. **Do hours worked, TV hours and upkeep hours effectively predict whether someone is rural or urban?**
+
+I used KNN, a gradient boosted tree and random forest, alongside my new supervised learning technique: SVM (Support Vector Machines). As the population is fairly urban heavy, I also used Cohen's kappa.
+
+```{r}
+#| label: model-data
+model_data <- atus |>
+  transmute(area,
+            work_hours   = paid_work / 60,
+            tv_hours     = tv / 60,
+            upkeep_hours = upkeep / 60)
+
+model_data |>
+  group_by(area) |>
+  summarise(work_hours   = mean(work_hours),
+            tv_hours     = mean(tv_hours),
+            upkeep_hours = mean(upkeep_hours)) |>
+  kable(digits = 2, col.names = c("Area", "Paid work", "TV", "Upkeep"),
+        caption = "Average hours per day")
+```
+
+Rural adults work about half an hour less, watch about 20 minutes more TV and do 15 minutes more upkeep.
+
+## Training and testing data
+
+```{r}
+#| label: split
+set.seed(1)
+train_rows <- createDataPartition(model_data$area, p = .75, list = FALSE)
+
+train_data <- model_data |> slice(train_rows)
+test_data  <- model_data |> slice(-train_rows)
+
+table(test_data$area)
+```
+
+I trained every model on 75% of the people and tested it on the other 25%.
+
+**Accuracy vs Kappa:**
+
+85% of the test set is urban, so always guessing urban is already 85% accurate. Cohen's Kappa corrects for this: it compares a model's agreement with the truth to the agreement expected by chance. Kappa = 0 means no better than chance and 1 means perfect.
+
+## Support Vector Machine, my chosen new method
+
+An SVM draws the boundary that separates the two groups with the widest margin, the gap between the boundary and the closest points on each side. Only those closest points, the support vectors, decide where it goes. A radial kernel lets the boundary curve, and the cost sets how many mistakes are allowed inside the margin. I used the default settings.
+
+```{r}
+#| label: svm
+svm_model <- svm(area ~ work_hours + tv_hours + upkeep_hours,
+                 data = train_data,
+                 kernel = "radial")
+
+svm_preds <- predict(svm_model, test_data)
+table(predicted = svm_preds, actual = test_data$area) |> kable(caption = "SVM confusion matrix")
+
+mean(svm_preds == test_data$area)
+Kappa(table(svm_preds, test_data$area))
+
+svm_weighted <- svm(area ~ work_hours + tv_hours + upkeep_hours,
+                    data = train_data,
+                    kernel = "radial",
+                    class.weights = c(Rural = 5.6, Urban = 1))   
+
+svm_preds_w <- predict(svm_weighted, test_data)
+table(predicted = svm_preds_w, actual = test_data$area) |> kable(caption = "SVM weighted confusion matrix")
+
+mean(svm_preds_w == test_data$area)
+Kappa(table(svm_preds_w, test_data$area))
+
+```
+
+The SVM predicts urban for everyone: 85% accurate, but Kappa = 0. Its boundary doesn't cut the data along the rural–urban divide at all. Every test person lands on the urban side, so the 85% accuracy is just the share of urban people in the test set. Rural and urban people overlap so much in work, TV and upkeep that there is no region where rural people are the majority, so the small gaps from the unsupervised section are less differentiating than they looked. Any boundary that called a group "rural" would misclassify more urban people than rural people it caught, so the SVM's cheapest option is to call everyone urban.
+
+By default, the SVM treats a mistake on a rural person the same as one on an urban person. Since there are 5.6 urban people for every rural person, I used class weights to make each rural mistake cost 5.6 times more, forcing the SVM to draw a rural region.
+
+The weighted SVM now calls 2,887 people rural and catches 510 of the 1,112 rural people. Its accuracy drops to \~60%, but Kappa rises from 0 to 0.048. 0.048 is very small: even when the SVM is forced to look for rural people, work, TV and upkeep can't separate them well.
+
+## KNN
+
+```{r}
+#| label: knn
+# 1,591 training people have 0 hours of all three, more ties than knn() can handle,
+# so I use a random 5,000 people from the training data
+set.seed(1)
+knn_train <- train_data |> slice_sample(n = 5000)
+
+knn_preds <- knn(train = knn_train |> select(-area),
+                 test = test_data |> select(-area),
+                 cl = knn_train$area,
+                 k = 5)
+
+table(predicted = knn_preds, actual = test_data$area)
+
+mean(knn_preds == test_data$area)
+Kappa(table(knn_preds, test_data$area))
+```
+
+All three inputs are in hours, so they are already on the same scale. Its accuracy is lower than 85% because KNN tried to call some people rural, and most of those guesses (117 of 131) were actually urban people, which is why its Kappa is slightly negative.
+
+## Random forest
+
+```{r}
+#| label: random-forest
+set.seed(1)
+rf_model <- ranger(area ~ work_hours + tv_hours + upkeep_hours,
+                   data = train_data,
+                   importance = "permutation")
+
+rf_preds <- predict(rf_model, test_data)$predictions
+table(predicted = rf_preds, actual = test_data$area)
+
+mean(rf_preds == test_data$area)
+Kappa(table(rf_preds, test_data$area))
+
+rf_model$variable.importance
+```
+
+The forest calls only 14 people rural (5 correctly). Its accuracy is slightly below always guessing urban (84.9% vs 85.0%). Upkeep is its most important input, but all three importances are tiny.
+
+## Gradient boosted trees
+
+```{r}
+#| label: gbm
+tuning_grid <- expand.grid(
+  n.trees = c(100, 500),
+  interaction.depth = c(1, 2),
+  n.minobsinnode = c(2),
+  shrinkage = c(0.01)
+)
+
+set.seed(1)
+gbm_model <- train(area ~ work_hours + tv_hours + upkeep_hours,
+                   data = train_data,
+                   method = "gbm",
+                   tuneGrid = tuning_grid,
+                   verbose = FALSE,
+                   trControl = trainControl(method = "cv", number = 5))
+
+gbm_preds <- predict(gbm_model, test_data)
+table(predicted = gbm_preds, actual = test_data$area)
+
+mean(gbm_preds == test_data$area)
+Kappa(table(gbm_preds, test_data$area))
+
+gbm_model$bestTune
+
+# highest predicted chance of being rural for anyone in the test set
+max(predict(gbm_model, test_data, type = "prob")$Rural)
+
+# how much each input contributed to the trees
+summary(gbm_model$finalModel, plotit = FALSE)
+
+gbm_model
+```
+
+Like the SVM, the boosted trees predict urban for everyone. 5-fold cross-validation chose the simplest model, 100 trees with one split each. All four settings scored the same accuracy (85%), so more or deeper trees added nothing.
+
+The model starts from the overall rural share (15%) and each tree adjusts it slightly, but the highest rural probability it gives anyone in the test set is only 20%, far below the 50% needed to be called rural. The trees do use the inputs, upkeep most (57% of the splits' improvement), then TV (26%) and paid work (18%). But the differences between rural and urban people are too small to push anyone over the line.
+
+## Comparing the models
+
+```{r}
+#| label: compare
+
+tibble(model    = c("SVM", "SVM (weighted)", "KNN", "Random forest", "Boosted trees"),
+       accuracy = c(mean(svm_preds          == test_data$area),
+                    mean(svm_preds_w       == test_data$area),
+                    mean(knn_preds          == test_data$area),
+                    mean(rf_preds           == test_data$area),
+                    mean(gbm_preds          == test_data$area)),
+       kappa    = c(Kappa(table(svm_preds,          test_data$area))$Unweighted["value"],
+                    Kappa(table(svm_preds_w, test_data$area))$Unweighted["value"],
+                    Kappa(table(knn_preds,          test_data$area))$Unweighted["value"],
+                    Kappa(table(rf_preds,           test_data$area))$Unweighted["value"],
+                    Kappa(table(gbm_preds,          test_data$area))$Unweighted["value"])) |>
+  arrange(desc(kappa), desc(accuracy)) |>
+  mutate(rank = row_number()) |>
+  select(rank, model, accuracy, kappa) |>
+  kable(digits = 3, col.names = c("Rank", "Model", "Accuracy", "Kappa"),
+        caption = "Test set results, best to worst (ranked by Kappa)")
+```
+
+**None of the models can tell rural from urban:**
+
+The four basic models are about 85% accurate, exactly what always guessing urban gets, with Kappa about 0. The weighted SVM ranks first even though it has the lowest accuracy (60%), because it's the only model that finds rural people. This is why I used Kappa.With 85% of people urban and only small differences in work, TV and upkeep, the safest guess for almost everyone is urban, so that is what the models learned.
+
+# Conclusion
+
+We're not all that different! The people used are similar enough that many different models can't tell them apart effectively. The three small differences revealed by unsupervised learning: upkeep, TV and work are not good tools to actually build a model that is good at sorting the people into rural and urban groups. Even the best model, an SVM forced to look for rural people, only reached a Kappa of 0.048.
